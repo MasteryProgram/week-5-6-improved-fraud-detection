@@ -1,0 +1,9 @@
+.venv/
+
+
+# Dataset
+data/raw/
+
+# Python cache
+__pycache__/
+*.pyc

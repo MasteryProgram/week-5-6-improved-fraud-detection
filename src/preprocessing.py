@@ -130,6 +130,13 @@ def clean_fraud_data(df):
     """
     df = drop_duplicates(df, label="fraud_data")
     report_missing(df, label="fraud_data")
+
+       # Check and handle missing age
+    n_missing_age = df["age"].isna().sum()
+    print(f"Missing age values: {n_missing_age}")
+    if n_missing_age > 0:
+        df["age"] = df["age"].fillna(df["age"].median())
+        print(f"Filled missing age with median: {df['age'].median()}")
     df = drop_missing_rows(df, ["signup_time", "purchase_time"], label="fraud_data")
 
     bad_age = df["age"] <= 0

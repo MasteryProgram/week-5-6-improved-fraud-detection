@@ -52,108 +52,85 @@ def drop_missing_rows(df, cols, label="dataset"):
 
 # ── GEOLOCATION ───────────────────────────────────────────────────────────────
 
-def ip_to_int(ip_str):
-    """
-    Convert a dotted-decimal IPv4 string to a 32-bit integer.
-    Formula: A*2^24 + B*2^16 + C*2^8 + D
-    Returns np.nan for any malformed input.
-    """
-    try:
-        parts = str(ip_str).strip().split(".")
-        if len(parts) != 4:
-            return np.nan
-        a, b, c, d = (int(p) for p in parts)
-        return float(a * 16777216 + b * 65536 + c * 256 + d)
-    except (ValueError, AttributeError):
-        return np.nan
-
-
-def convert_ip_column(df, col="ip_address"):
-    """
-    Add an `ip_int` column by converting the dotted-decimal IP column to integer.
-    The integer form is required for range-based lookup with merge_asof.
-    """
-    df = df.copy()
-    df["ip_int"] = df[col].apply(ip_to_int)
-    n_failed = df["ip_int"].isna().sum()
-    print(f"[convert_ip_column] Converted '{col}' -> 'ip_int'. "
-          f"Failed conversions: {n_failed:,}")
-    return df
-
-
-def merge_ip_country(fraud_df, ip_df):
-    """
-    Enrich fraud_df with a 'country' column via range-based IP lookup.
-
-    Strategy:
-    1. Sort ip_df by lower_bound.
-    2. merge_asof (backward) finds the largest lower_bound <= each ip_int.
-    3. Drop matches where ip_int > upper_bound (outside the matched range).
-    4. Fill unmatched rows with 'Unknown'.
-
-    Requires fraud_df to already have an 'ip_int' column.
-    """
-    if "ip_int" not in fraud_df.columns:
-        raise ValueError("fraud_df must contain 'ip_int'. Call convert_ip_column() first.")
-
-    ip_lookup = ip_df[["lower_bound_ip_address", "upper_bound_ip_address", "country"]].copy()
-    ip_lookup = ip_lookup.sort_values("lower_bound_ip_address").reset_index(drop=True)
-
-    fraud_sorted = fraud_df.sort_values("ip_int").reset_index(drop=True)
-
-    merged = pd.merge_asof(
-        fraud_sorted,
-        ip_lookup,
-        left_on="ip_int",
-        right_on="lower_bound_ip_address",
-        direction="backward"
-    )
-
-    out_of_range = merged["ip_int"] > merged["upper_bound_ip_address"]
-    merged.loc[out_of_range, "country"] = np.nan
-    merged["country"] = merged["country"].fillna("Unknown")
-    merged = merged.drop(columns=["lower_bound_ip_address", "upper_bound_ip_address"], errors="ignore")
-
-    n_unknown = (merged["country"] == "Unknown").sum()
-    print(f"[merge_ip_country] Done. Unmatched (Unknown): {n_unknown:,} / {len(merged):,}")
-    return merged
-
-
-# ── DATASET-SPECIFIC CLEANING ─────────────────────────────────────────────────
 
 def clean_fraud_data(df):
-    """
-    Full cleaning pipeline for Fraud_Data.csv:
-    - Drop duplicates
-    - Report and drop rows with null timestamps (critical for feature engineering)
-    - Drop rows with age <= 0 (data errors)
-    """
+    """Clean Fraud_Data.csv and enforce consistent data types."""
+    df = df.copy()
     df = drop_duplicates(df, label="fraud_data")
+
+    df["signup_time"] = pd.to_datetime(df["signup_time"], errors="coerce")
+    df["purchase_time"] = pd.to_datetime(df["purchase_time"], errors="coerce")
+    df["class"] = pd.to_numeric(df["class"], errors="coerce").astype("Int64")
+    df["age"] = pd.to_numeric(df["age"], errors="coerce")
+
     report_missing(df, label="fraud_data")
 
-       # Check and handle missing age
-    n_missing_age = df["age"].isna().sum()
-    print(f"Missing age values: {n_missing_age}")
-    if n_missing_age > 0:
-        df["age"] = df["age"].fillna(df["age"].median())
-        print(f"Filled missing age with median: {df['age'].median()}")
-    df = drop_missing_rows(df, ["signup_time", "purchase_time"], label="fraud_data")
+    if df["age"].isna().any():
+        median_age = int(df["age"].median(skipna=True))
+        df["age"] = df["age"].fillna(median_age)
+        print(f"[clean_fraud_data] Filled missing age with median: {median_age}")
+
+    df = drop_missing_rows(
+        df,
+        ["signup_time", "purchase_time", "class"],
+        label="fraud_data"
+    )
 
     bad_age = df["age"] <= 0
     if bad_age.sum() > 0:
         print(f"[clean_fraud_data] Dropping {bad_age.sum()} rows with age <= 0")
-        df = df[~bad_age]
+        df = df.loc[~bad_age]
 
+    df["class"] = df["class"].astype(int)
     return df.reset_index(drop=True)
 
 
+def add_time_features(df):
+    """Add engineered time features for Fraud_Data.csv."""
+    df = df.copy()
+    if "purchase_time" not in df.columns or "signup_time" not in df.columns:
+        raise ValueError("DataFrame must contain 'purchase_time' and 'signup_time'.")
+
+    df["hour_of_day"] = df["purchase_time"].dt.hour
+    df["day_of_week"] = df["purchase_time"].dt.day_name()
+    df["time_since_signup"] = (
+        df["purchase_time"] - df["signup_time"]
+    ).dt.total_seconds() / 3600.0
+    return df
+
+
+def add_transaction_velocity(df):
+    """Add transaction frequency features using user and device history."""
+    df = df.copy()
+    df = df.sort_values(["user_id", "device_id", "purchase_time"]).reset_index(drop=True)
+    df["user_txn_count"] = df.groupby("user_id")["user_id"].transform("count")
+    df["device_txn_count"] = df.groupby("device_id")["device_id"].transform("count")
+
+    for window in ["7D", "30D"]:
+        col_name = f"device_txn_count_{window.lower()}"
+        df[col_name] = (
+            df.groupby("device_id")["purchase_time"]
+            .rolling(window, on="purchase_time")
+            .count()
+            .reset_index(level=0, drop=True)
+        )
+        df[col_name] = df[col_name].fillna(1).astype(int)
+
+    return df
+
+
+def build_fraud_features(df):
+    """Run the full Fraud_Data feature engineering pipeline."""
+    df = add_time_features(df)
+    df = add_transaction_velocity(df)
+    return df
+
+
+# ── DATASET-SPECIFIC CLEANING ─────────────────────────────────────────────────
+
+
 def clean_creditcard(df):
-    """
-    Minimal cleaning for creditcard.csv:
-    - Drop duplicates
-    - Report missing values (expected: none)
-    - Ensure Class is int
-    """
+    """Minimal cleaning for creditcard.csv: duplicates, missing values, and type consistency."""
     df = drop_duplicates(df, label="creditcard")
     report_missing(df, label="creditcard")
     df["Class"] = df["Class"].astype(int)

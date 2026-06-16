@@ -102,19 +102,21 @@ def add_time_features(df):
 def add_transaction_velocity(df):
     """Add transaction frequency features using user and device history."""
     df = df.copy()
-    df = df.sort_values(["user_id", "device_id", "purchase_time"]).reset_index(drop=True)
+    # Sort by device + time so the time-based rolling windows are monotonic
+    # within each device group (a requirement for time-window rolling).
+    df = df.sort_values(["device_id", "purchase_time"]).reset_index(drop=True)
     df["user_txn_count"] = df.groupby("user_id")["user_id"].transform("count")
     df["device_txn_count"] = df.groupby("device_id")["device_id"].transform("count")
 
     for window in ["7D", "30D"]:
         col_name = f"device_txn_count_{window.lower()}"
-        df[col_name] = (
-            df.groupby("device_id")["purchase_time"]
-            .rolling(window, on="purchase_time")
-            .count()
-            .reset_index(level=0, drop=True)
-        )
-        df[col_name] = df[col_name].fillna(1).astype(int)
+        # Roll over the whole group frame (not a single Series) so `on=` can
+        # reference the purchase_time column; count any always-present column.
+        # groupby(sort=True) emits groups in sorted device_id order and rows in
+        # their existing (purchase_time) order, which matches df's row order
+        # after the sort above — so assign positionally to avoid index issues.
+        rolled = df.groupby("device_id").rolling(window, on="purchase_time")["user_id"].count()
+        df[col_name] = rolled.fillna(1).astype(int).to_numpy()
 
     return df
 
